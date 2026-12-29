@@ -679,11 +679,14 @@ impl IdentityRepository for FaultyRepository {
         self.inner.create_api_token(token).await
     }
 
-    async fn list_api_tokens(&self, user_id: &str) -> StorageResult<Vec<ApiToken>> {
+    async fn list_api_tokens(&self, user_id: Option<&str>) -> StorageResult<Vec<ApiToken>> {
         self.inner.list_api_tokens(user_id).await
     }
 
-    async fn get_user_by_api_token(&self, token_hash: &str) -> StorageResult<Option<User>> {
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> StorageResult<Option<(User, ApiToken)>> {
         self.inner.get_user_by_api_token(token_hash).await
     }
 
@@ -695,8 +698,8 @@ impl IdentityRepository for FaultyRepository {
         self.inner.purge_expired_sessions(expires_before).await
     }
 
-    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize> {
-        self.inner.purge_revoked_api_tokens(revoked_before).await
+    async fn purge_ended_api_tokens(&self, ended_before: i64) -> StorageResult<usize> {
+        self.inner.purge_ended_api_tokens(ended_before).await
     }
 }
 
@@ -753,8 +756,8 @@ impl RoleRepository for FaultyRepository {
         self.inner.export_roles_snapshot().await
     }
 
-    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64> {
-        self.inner.count_users_with_role(role_slug).await
+    async fn count_role_uses(&self, role_slug: &str) -> StorageResult<i64> {
+        self.inner.count_role_uses(role_slug).await
     }
 
     async fn apply_roles_bundle(

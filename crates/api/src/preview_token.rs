@@ -67,9 +67,17 @@ impl PreviewConfig {
         record_id: &str,
         record_type: &str,
         locale: Option<&str>,
-        issuer: (&str, &Role),
+        issuer_id: &str,
+        (role, limit): (&Role, Option<&Role>),
     ) -> (String, u64) {
-        self.sign_at(record_id, record_type, locale, issuer, unix_now())
+        self.sign_at(
+            record_id,
+            record_type,
+            locale,
+            issuer_id,
+            (role, limit),
+            unix_now(),
+        )
     }
 
     pub fn sign_at(
@@ -77,7 +85,8 @@ impl PreviewConfig {
         record_id: &str,
         record_type: &str,
         locale: Option<&str>,
-        issuer: (&str, &Role),
+        issuer_id: &str,
+        (role, limit): (&Role, Option<&Role>),
         now: u64,
     ) -> (String, u64) {
         let exp = now.saturating_add(self.ttl_seconds);
@@ -85,8 +94,9 @@ impl PreviewConfig {
             sub: record_id.to_string(),
             typ: record_type.to_string(),
             loc: locale.map(str::to_string),
-            uid: Some(issuer.0.to_string()),
-            role: Some(issuer.1.clone()),
+            uid: Some(issuer_id.to_string()),
+            role: Some(role.clone()),
+            limit: limit.cloned(),
             exp,
         };
         let payload = serde_json::to_vec(&claims).unwrap_or_default();
@@ -152,6 +162,9 @@ pub struct PreviewClaims {
     pub uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
+    /// The limit of the API token that requested the link (ADR 0106).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Role>,
     pub exp: u64,
 }
 
@@ -306,7 +319,8 @@ mod tests {
             "rec-1",
             "articles",
             Some("pl"),
-            ("u-1", &Role::Editor),
+            "u-1",
+            (&Role::Editor, None),
             1_000,
         );
         assert_eq!(exp, 1_600);

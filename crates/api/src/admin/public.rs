@@ -41,7 +41,8 @@ pub(super) async fn consumer_preview_record(
         &record.id,
         &record.record_type,
         locale,
-        (&session.user_id, &session.role),
+        &session.user_id,
+        (&session.role, None),
     );
     let slug = record.data.get("slug").and_then(Value::as_str);
     let Some(consumer_url) = state.preview.render_consumer_url(

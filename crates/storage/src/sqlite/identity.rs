@@ -1,10 +1,10 @@
 //! `IdentityRepository` implementation for `SqliteRepository`.
 
 use super::{
-    params, user_from_row, ApiToken, Arc, AuthError, Error, OptionalExtension, PasswordReset, Role,
-    Session, SqliteRepository, TotpRecord, TransactionBehavior, User,
+    api_token_from_row, params, user_from_row, ApiToken, Arc, AuthError, Error, OptionalExtension,
+    PasswordReset, Role, Session, SqliteRepository, TotpRecord, TransactionBehavior, User,
 };
-use crate::StorageResult;
+use crate::{auth::LIMITED_TOKEN_PREFIX, StorageResult};
 use async_trait::async_trait;
 
 #[async_trait]
@@ -805,44 +805,50 @@ impl crate::IdentityRepository for SqliteRepository {
         let conn = Arc::clone(&self.conn);
         let token = token.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
-                "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(role) = &token.role {
+                let known: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM roles WHERE slug = ?1",
+                    [role.as_str()],
+                    |row| row.get(0),
+                )?;
+                if known == 0 {
+                    let unknown = AuthError::UnknownRole(role.as_str().to_string());
+                    return Err::<(), Box<dyn Error + Send + Sync>>(Box::new(unknown));
+                }
+            }
+            tx.execute(
+                "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at, role, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     token.id,
                     token.user_id,
                     token.name,
-                    token.token_hash,
+                    token.stored_digest(),
                     token.created_at,
                     token.revoked_at,
+                    token.role.as_ref().map(Role::as_str),
+                    token.expires_at,
                 ],
             )?;
+            tx.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await?
         .map_err(Into::into)
     }
 
-    async fn list_api_tokens(&self, user_id: &str) -> StorageResult<Vec<ApiToken>> {
+    async fn list_api_tokens(&self, user_id: Option<&str>) -> StorageResult<Vec<ApiToken>> {
         let conn = Arc::clone(&self.conn);
-        let user_id = user_id.to_string();
+        let user_id = user_id.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
-                "SELECT id, user_id, name, token_hash, created_at, revoked_at
-                 FROM api_tokens WHERE user_id = ?1 ORDER BY created_at DESC",
+                "SELECT id, user_id, name, token_hash, created_at, revoked_at, role, expires_at
+                 FROM api_tokens WHERE ?1 IS NULL OR user_id = ?1 ORDER BY created_at DESC",
             )?;
-            let rows = stmt.query_map([&user_id], |row| {
-                Ok(ApiToken {
-                    id: row.get(0)?,
-                    user_id: row.get(1)?,
-                    name: row.get(2)?,
-                    token_hash: row.get(3)?,
-                    created_at: row.get(4)?,
-                    revoked_at: row.get(5)?,
-                })
-            })?;
+            let rows = stmt.query_map([&user_id], |row| api_token_from_row(row, 0))?;
             let mut tokens = Vec::new();
             for row in rows {
                 tokens.push(row?);
@@ -853,18 +859,22 @@ impl crate::IdentityRepository for SqliteRepository {
         .map_err(Into::into)
     }
 
-    async fn get_user_by_api_token(&self, token_hash: &str) -> StorageResult<Option<User>> {
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> StorageResult<Option<(User, ApiToken)>> {
         let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let user = conn
                 .query_row(
-                    "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email,
+                            t.id, t.user_id, t.name, t.token_hash, t.created_at, t.revoked_at, t.role, t.expires_at
                      FROM api_tokens t JOIN users u ON u.id = t.user_id
-                     WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.active = 1",
-                    [&token_hash],
-                    user_from_row,
+                     WHERE t.token_hash IN (?1, ?2) AND t.revoked_at IS NULL AND u.active = 1",
+                    [&token_hash, &format!("{LIMITED_TOKEN_PREFIX}{token_hash}")],
+                    |row| Ok((user_from_row(row)?, api_token_from_row(row, 8)?)),
                 )
                 .optional()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(user)
@@ -903,17 +913,18 @@ impl crate::IdentityRepository for SqliteRepository {
         .map_err(Into::into)
     }
 
-    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize> {
+    async fn purge_ended_api_tokens(&self, ended_before: i64) -> StorageResult<usize> {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let deleted = conn.execute(
                 "DELETE FROM api_tokens
-                 WHERE revoked_at IS NOT NULL
-                   AND revoked_at != ''
-                   AND revoked_at NOT GLOB '*[^0-9]*'
-                   AND CAST(revoked_at AS INTEGER) < ?1",
-                params![revoked_before],
+                 WHERE (revoked_at IS NOT NULL
+                        AND revoked_at != ''
+                        AND revoked_at NOT GLOB '*[^0-9]*'
+                        AND CAST(revoked_at AS INTEGER) < ?1)
+                    OR expires_at < ?1",
+                params![ended_before],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
         })

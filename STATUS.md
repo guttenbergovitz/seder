@@ -93,8 +93,8 @@ component catalogue (`/design-system`).
   templates), webhook delivery, and the **Admin Forms Inbox** with drawers and
   CSV export.
 - **Identities, custom roles, and field-level permissions (ADRs 0017, 0066,
-  0078):** persisted accounts, revocable sessions, personal API bearer tokens
-  under **My account** (`/admin/account`), administrator directory under
+  0078, 0106):** persisted accounts, revocable sessions, personal API bearer tokens
+  under **My account** (`/admin/account`) with an optional role limit and expiry, administrator directory under
   **Users & access** (`/admin/settings/users`), operator recovery via
   `RECOVERY_PASSWORD=... seder reset-admin <username>`, and Directus-style
   **Roles & permissions** (`/admin/settings/roles`) with custom roles,

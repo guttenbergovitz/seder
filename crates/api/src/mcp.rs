@@ -5,8 +5,11 @@
 //! `update_draft`) over JSON-RPC 2.0 at `POST /mcp`, authenticated via
 //! persisted personal API bearer tokens (ADR 0066).
 
-use crate::{admin::AppState, auth};
-use application::{Action, ApplicationError, PublicationStatus, User};
+use crate::{
+    admin::AppState,
+    auth::{self, TokenCheck},
+};
+use application::{Action, ApiActor, ApplicationError, PublicationStatus};
 use axum::{
     extract::Extension,
     http::{header, HeaderMap, StatusCode},
@@ -17,7 +20,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 #[cfg(test)]
-use storage::Repository;
+use storage::{Repository, User};
 
 pub const MCP_MODE_METADATA_KEY: &str = "mcp_mode";
 const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -294,7 +297,7 @@ fn tool_result(payload: Value, is_error: bool) -> Value {
     })
 }
 
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box<Response>> {
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<ApiActor, Box<Response>> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -311,22 +314,13 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box
         )
             .into_response()));
     };
-    match auth::authenticate_bearer_token(state.service.identity(), token).await {
-        Ok(Some(user)) => Ok(user),
-        Ok(None) => Err(Box::new(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32001, "message": "Invalid or revoked API bearer token." }
-                })),
-            )
-                .into_response(),
-        )),
+    let refused = match auth::authenticate_bearer_token(state.service.identity(), token).await {
+        Ok(TokenCheck::Valid(actor)) => return Ok(actor),
+        Ok(TokenCheck::Expired) => "The API bearer token has expired.",
+        Ok(TokenCheck::Unknown) => "Invalid or revoked API bearer token.",
         Err(error) => {
             tracing::error!(error = %error, "MCP bearer authentication lookup failed");
-            Err(Box::new(
+            return Err(Box::new(
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({
@@ -336,9 +330,20 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box
                     })),
                 )
                     .into_response(),
-            ))
+            ));
         }
-    }
+    };
+    Err(Box::new(
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32001, "message": refused }
+            })),
+        )
+            .into_response(),
+    ))
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
@@ -455,7 +460,7 @@ async fn handle_mcp(
                         &format!("Unknown content type '{record_type}'."),
                     );
                 }
-                let policy = state.service.resolve_policy(record_type, &user.role).await;
+                let policy = user.policy(&state.service, record_type).await;
                 let locale = query_part.and_then(|qs| {
                     qs.split('&')
                         .find_map(|pair| pair.strip_prefix("locale="))
@@ -562,7 +567,9 @@ async fn handle_mcp(
             )
         }
         "tools/list" => {
-            let include_writes = mode.allows_draft_writes() && user.role.can(Action::Create);
+            let include_writes = mode.allows_draft_writes()
+                && (user.can_anywhere(&state.service, Action::Create).await
+                    || user.can_anywhere(&state.service, Action::Update).await);
             rpc_ok(
                 request.id,
                 json!({ "tools": tool_catalogue(include_writes) }),
@@ -587,7 +594,7 @@ async fn handle_mcp(
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn dispatch_tool(
     state: &AppState,
-    user: &User,
+    user: &ApiActor,
     mode: McpMode,
     name: &str,
     args: Value,
@@ -654,12 +661,12 @@ async fn dispatch_tool(
             // Uniqueness and relation errors name other records, so validation is a
             // write-side tool: it needs a write grant on the type, and an exclude_id
             // must be a record the caller could update.
-            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            let policy = user.policy(&state.service, record_type).await;
             if !policy.scope_for(Action::Create).allows_any()
                 && !policy.scope_for(Action::Update).allows_any()
             {
                 return tool_result(
-                    json!({ "error": "Your role does not permit validating this content type." }),
+                    json!({ "error": format!("{} does not permit validating this content type.", user.your_role()) }),
                     true,
                 );
             }
@@ -672,7 +679,7 @@ async fn dispatch_tool(
                             existing.created_by.as_deref(),
                         ) {
                             return tool_result(
-                                json!({ "error": "Your role may not validate against this record." }),
+                                json!({ "error": format!("{} may not validate against this record.", user.your_role()) }),
                                 true,
                             );
                         }
@@ -721,10 +728,10 @@ async fn dispatch_tool(
             let Some(record_type) = args.get("type").and_then(Value::as_str) else {
                 return tool_result(json!({ "error": "Missing 'type' argument." }), true);
             };
-            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            let policy = user.policy(&state.service, record_type).await;
             if !policy.scope_for(Action::Read).allows_any() {
                 return tool_result(
-                    json!({ "error": "Your role does not permit reading this content type." }),
+                    json!({ "error": format!("{} does not permit reading this content type.", user.your_role()) }),
                     true,
                 );
             }
@@ -840,17 +847,14 @@ async fn dispatch_tool(
             };
             match state.service.preview(id).await {
                 Ok(Some(record)) => {
-                    let policy = state
-                        .service
-                        .resolve_policy(&record.record_type, &user.role)
-                        .await;
+                    let policy = user.policy(&state.service, &record.record_type).await;
                     if !policy.allows_record(
                         Action::Read,
                         Some(&user.id),
                         record.created_by.as_deref(),
                     ) {
                         return tool_result(
-                            json!({ "error": "Your role does not permit reading this record." }),
+                            json!({ "error": format!("{} does not permit reading this record.", user.your_role()) }),
                             true,
                         );
                     }
@@ -883,17 +887,14 @@ async fn dispatch_tool(
             };
             match state.service.preview(id).await {
                 Ok(Some(record)) => {
-                    let policy = state
-                        .service
-                        .resolve_policy(&record.record_type, &user.role)
-                        .await;
+                    let policy = user.policy(&state.service, &record.record_type).await;
                     if !policy.allows_record(
                         Action::Read,
                         Some(&user.id),
                         record.created_by.as_deref(),
                     ) {
                         return tool_result(
-                            json!({ "error": "Your role does not permit reading this record." }),
+                            json!({ "error": format!("{} does not permit reading this record.", user.your_role()) }),
                             true,
                         );
                     }
@@ -939,17 +940,17 @@ async fn dispatch_tool(
             let Some(data) = args.get("data").cloned() else {
                 return tool_result(json!({ "error": "Missing 'data' argument." }), true);
             };
-            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            let policy = user.policy(&state.service, record_type).await;
             if !policy.scope_for(Action::Create).allows_any() {
                 return tool_result(
-                    json!({ "error": "Your role does not permit creating drafts of this type." }),
+                    json!({ "error": format!("{} does not permit creating drafts of this type.", user.your_role()) }),
                     true,
                 );
             }
             if let Err(fields) = policy.check_write_data(&data, None) {
                 return tool_result(
                     json!({
-                        "error": format!("Your role cannot modify restricted field(s): {}.", fields.join(", "))
+                        "error": format!("{} cannot modify restricted field(s): {}.", user.your_role(), fields.join(", "))
                     }),
                     true,
                 );
@@ -1016,24 +1017,21 @@ async fn dispatch_tool(
                 Ok(None) => return tool_result(json!({ "error": "Record not found." }), true),
                 Err(error) => return tool_result(json!({ "error": error.to_string() }), true),
             };
-            let policy = state
-                .service
-                .resolve_policy(&existing.record_type, &user.role)
-                .await;
+            let policy = user.policy(&state.service, &existing.record_type).await;
             if !policy.allows_record(
                 Action::Update,
                 Some(&user.id),
                 existing.created_by.as_deref(),
             ) {
                 return tool_result(
-                    json!({ "error": "Your role does not permit updating this draft." }),
+                    json!({ "error": format!("{} does not permit updating this draft.", user.your_role()) }),
                     true,
                 );
             }
             if let Err(fields) = policy.check_write_data(&data, Some(&existing.data)) {
                 return tool_result(
                     json!({
-                        "error": format!("Your role cannot modify restricted field(s): {}.", fields.join(", "))
+                        "error": format!("{} cannot modify restricted field(s): {}.", user.your_role(), fields.join(", "))
                     }),
                     true,
                 );
@@ -1146,12 +1144,14 @@ collections:
         };
         repo.create_user(&editor).await.unwrap();
         repo.create_user(&viewer).await.unwrap();
-        let (_, editor_token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "agent")
-            .await
-            .unwrap();
-        let (_, viewer_token) = auth::create_user_api_token(repo.as_ref(), "u-viewer", "reader")
-            .await
-            .unwrap();
+        let (_, editor_token) =
+            auth::create_user_api_token(repo.as_ref(), "u-editor", "agent", None, None)
+                .await
+                .unwrap();
+        let (_, viewer_token) =
+            auth::create_user_api_token(repo.as_ref(), "u-viewer", "reader", None, None)
+                .await
+                .unwrap();
         let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
             .data(Arc::clone(&registry))
             .data(Arc::clone(&service))
@@ -1263,9 +1263,10 @@ collections:
         })
         .await
         .unwrap();
-        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "agent")
-            .await
-            .unwrap();
+        let (_, token) =
+            auth::create_user_api_token(repo.as_ref(), "u-outsider", "agent", None, None)
+                .await
+                .unwrap();
 
         let calls = [
             json!({"name": "search_records", "arguments": {"type": "articles", "q": "Secret"}}),
@@ -1369,7 +1370,7 @@ collections:
         })
         .await
         .unwrap();
-        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-bob", "agent")
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-bob", "agent", None, None)
             .await
             .unwrap();
 
@@ -1598,9 +1599,10 @@ collections:
         })
         .await
         .unwrap();
-        let (_, reader_token) = auth::create_user_api_token(repo.as_ref(), "u-reader", "agent")
-            .await
-            .unwrap();
+        let (_, reader_token) =
+            auth::create_user_api_token(repo.as_ref(), "u-reader", "agent", None, None)
+                .await
+                .unwrap();
 
         let get = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "get_record", "arguments": {"id": record.id}}});

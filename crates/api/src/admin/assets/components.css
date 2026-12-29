@@ -638,6 +638,11 @@
   }
 }
 
+/* The date of a token matters only for the choice "On a chosen date". */
+form:has(#token-expiry):not(:has(#token-expiry option[value='date']:checked)) .token-expiry-date {
+  display: none;
+}
+
 .ui-secret-banner {
   display: grid;
   gap: 10px;

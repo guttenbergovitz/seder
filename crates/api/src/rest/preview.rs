@@ -35,7 +35,7 @@ pub(super) async fn create_preview_token(
         Err(error) => return map_app_error(error),
     };
     if !policy.allows_record(Action::Read, Some(&user.id), existing.created_by.as_deref()) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     let locale = payload
         .and_then(|Json(body)| body.locale)
@@ -45,7 +45,8 @@ pub(super) async fn create_preview_token(
         &existing.id,
         &existing.record_type,
         locale.as_deref(),
-        (&user.id, &user.role),
+        &user.id,
+        user.issuer_role(),
     );
     let type_override = state
         .content_registry
@@ -120,7 +121,7 @@ pub(super) async fn get_signed_preview(
         Ok(Some(mut resolved)) if resolved.record.record_type == claims.typ => {
             let policy = state
                 .service
-                .resolve_policy(&claims.typ, &issuer.role)
+                .resolve_token_policy(&claims.typ, &issuer.role, claims.limit.as_ref())
                 .await;
             if !policy.allows_record(
                 Action::Read,

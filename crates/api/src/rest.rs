@@ -1,9 +1,12 @@
 //! REST content delivery API under `/api/v1` (ADRs 0057, 0066 and 0069).
 
-use crate::{admin::AppState, auth};
+use crate::{
+    admin::AppState,
+    auth::{self, TokenCheck},
+};
 use application::{
     query::{Comparison, Direction, Operator, Predicate, PublishedQuery, Sort},
-    Action, ApplicationError, ResolvedRecord, User,
+    Action, ApiActor, ApplicationError, ResolvedRecord,
 };
 use axum::{
     extract::{Path, Query},
@@ -518,7 +521,10 @@ fn map_app_error(error: ApplicationError) -> Response {
 
 /// Authenticates strictly against persisted user API bearer tokens (ADR 0066).
 /// Does not accept the legacy `GRAPHQL_ADMIN_TOKEN`.
-async fn authenticate_bearer(state: &AppState, headers: &HeaderMap) -> Result<User, Box<Response>> {
+async fn authenticate_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ApiActor, Box<Response>> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -533,8 +539,14 @@ async fn authenticate_bearer(state: &AppState, headers: &HeaderMap) -> Result<Us
         )));
     };
     match auth::authenticate_bearer_token(state.service.identity(), token).await {
-        Ok(Some(user)) => Ok(user),
-        Ok(None) => Err(Box::new(problem(
+        Ok(TokenCheck::Valid(actor)) => Ok(actor),
+        Ok(TokenCheck::Expired) => Err(Box::new(problem(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "The supplied bearer token has expired.",
+            None,
+        ))),
+        Ok(TokenCheck::Unknown) => Err(Box::new(problem(
             StatusCode::UNAUTHORIZED,
             "Unauthorized",
             "The supplied bearer token is invalid or revoked.",
@@ -557,17 +569,16 @@ async fn authenticate_type_policy(
     headers: &HeaderMap,
     record_type: &str,
     required: Action,
-) -> Result<(User, application::TypePolicy), Box<Response>> {
+) -> Result<(ApiActor, application::TypePolicy), Box<Response>> {
     let user = authenticate_bearer(state, headers).await?;
-    let policy = state.service.resolve_policy(record_type, &user.role).await;
+    let policy = user.policy(&state.service, record_type).await;
     if !policy.scope_for(required).allows_any() {
         return Err(Box::new(problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
             format!(
-                "Role '{}' does not permit this action on '{}'.",
-                user.role.as_str(),
-                record_type
+                "{} does not permit this action on '{record_type}'.",
+                user.role_label()
             ),
             None,
         )));
@@ -575,26 +586,26 @@ async fn authenticate_type_policy(
     Ok((user, policy))
 }
 
-fn forbidden_fields_response(fields: &[String]) -> Response {
+fn forbidden_fields_response(user: &ApiActor, fields: &[String]) -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "Forbidden",
         format!(
-            "Your role cannot modify restricted field(s): {}.",
+            "{} cannot modify restricted field(s): {}.",
+            user.your_role(),
             fields.join(", ")
         ),
         None,
     )
 }
 
-fn forbidden_ownership_response(role: &storage::Role, record_type: &str) -> Response {
+fn forbidden_ownership_response(user: &ApiActor, record_type: &str) -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "Forbidden",
         format!(
-            "Role '{}' may only access its own '{}' records.",
-            role.as_str(),
-            record_type
+            "{} may only access its own '{record_type}' records.",
+            user.role_label()
         ),
         None,
     )

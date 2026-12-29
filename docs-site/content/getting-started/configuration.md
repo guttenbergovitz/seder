@@ -100,7 +100,7 @@ are never removed). The remaining retention windows are configurable:
 | --- | --- | --- |
 | `TRASH_RETENTION_DAYS` | unset | Automatically purge trashed records after this many days. Unset keeps trashed records until purged by hand. |
 | `IDEMPOTENCY_RETENTION_SECS` | `86400` | Age (seconds) after which completed REST `Idempotency-Key` rows are purged hourly (`0` disables). |
-| `REVOKED_TOKEN_RETENTION_DAYS` | `30` | Age (days) after which revoked personal API tokens are purged hourly (`0` disables; active tokens are never purged). |
+| `REVOKED_TOKEN_RETENTION_DAYS` | `30` | Age (days) after which revoked and expired personal API tokens are purged hourly (`0` disables; active tokens are never purged). |
 | `AUDIT_RETENTION_DAYS` | `0` | Optional age (days) after which old `audit_events` rows are purged hourly (`0` retains indefinitely). |
 
 ## Mail (forms)

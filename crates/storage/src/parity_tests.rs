@@ -958,6 +958,8 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
         token_hash: "tok-hash".into(),
         created_at: "12".into(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -966,6 +968,7 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
             .await
             .unwrap()
             .unwrap()
+            .0
             .username,
         "editor"
     );
@@ -1148,6 +1151,88 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
 /// applied one stores exactly its own rows. Shared by every backend's test module.
 /// API tokens end with a password reset and with deactivation, and stay ended when the
 /// account is reactivated. Shared by every backend's test module.
+/// A limited token (ADR 0106) keeps its limit, protects its role from deletion, and is stored so
+/// that a release without limits does not find it.
+pub(crate) async fn verify_limited_api_tokens(repo: &dyn Repository) {
+    use crate::auth::{ApiToken, AuthError, Role, RoleDefinition, User};
+    repo.create_user(&User {
+        id: "u-limits".into(),
+        username: "limits".into(),
+        email: None,
+        password_hash: "h".into(),
+        role: Role::Admin,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(RoleDefinition {
+        slug: "indexer".into(),
+        name: "Indexer".into(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    let token = |id: &str, role: Option<&str>, expires_at: Option<i64>| ApiToken {
+        id: id.into(),
+        user_id: "u-limits".into(),
+        name: id.into(),
+        token_hash: format!("digest-{id}"),
+        created_at: "1".into(),
+        revoked_at: None,
+        role: role.map(|slug| Role::Custom(slug.into())),
+        expires_at,
+    };
+    let far = 32_503_680_000;
+    for new in [
+        token("plain", None, None),
+        token("limited", Some("indexer"), Some(far)),
+        token("expired", Some("indexer"), Some(500)),
+    ] {
+        repo.create_api_token(&new).await.unwrap();
+        let (user, found) = repo
+            .get_user_by_api_token(&new.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.id, "u-limits");
+        assert_eq!((&found.role, found.expires_at), (&new.role, new.expires_at));
+        // Older releases look for the bare digest.
+        assert_eq!(found.token_hash == new.token_hash, new.id == "plain");
+    }
+    assert!(matches!(
+        repo.create_api_token(&token("unknown", Some("nobody"), None))
+            .await,
+        Err(crate::StorageError::Auth(AuthError::UnknownRole(_)))
+    ));
+
+    assert_eq!(repo.count_role_uses("indexer").await.unwrap(), 1);
+    assert!(matches!(
+        repo.delete_role("indexer").await,
+        Err(crate::StorageError::Auth(AuthError::RoleInUse(_)))
+    ));
+    assert!(matches!(
+        repo.apply_roles_bundle(&[], &[], &[], &["indexer".to_string()])
+            .await,
+        Err(crate::StorageError::Auth(AuthError::RoleInUse(_)))
+    ));
+    assert!(repo.revoke_api_token("limited", "400").await.unwrap());
+    assert!(
+        repo.delete_role("indexer").await.unwrap(),
+        "revoked and expired tokens do not hold a role"
+    );
+
+    assert_eq!(repo.purge_ended_api_tokens(501).await.unwrap(), 2);
+    let left = repo.list_api_tokens(None).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, "plain");
+}
+
 pub(crate) async fn verify_api_tokens_end_with_reset_and_deactivation(repo: &dyn Repository) {
     use crate::auth::{ApiToken, Role, User};
     let user = repo
@@ -1170,6 +1255,8 @@ pub(crate) async fn verify_api_tokens_end_with_reset_and_deactivation(repo: &dyn
         token_hash: "hash-of-ci".into(),
         created_at: "1".into(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -1197,6 +1284,8 @@ pub(crate) async fn verify_api_tokens_end_with_reset_and_deactivation(repo: &dyn
         token_hash: "hash-of-after".into(),
         created_at: "3".into(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -1237,6 +1326,8 @@ pub(crate) async fn verify_reset_link_and_recovery_end_api_tokens(repo: &dyn Rep
         token_hash: "hash-of-link".into(),
         created_at: "1".into(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -1268,6 +1359,8 @@ pub(crate) async fn verify_reset_link_and_recovery_end_api_tokens(repo: &dyn Rep
         token_hash: "hash-of-recover".into(),
         created_at: "3".into(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -4442,6 +4535,8 @@ pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
         token_hash: "h-active".into(),
         created_at: "100".into(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -4452,6 +4547,8 @@ pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
         token_hash: "h-old".into(),
         created_at: "100".into(),
         revoked_at: Some("200".into()),
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -4462,11 +4559,13 @@ pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
         token_hash: "h-new".into(),
         created_at: "100".into(),
         revoked_at: Some("900".into()),
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
-    assert_eq!(repo.purge_revoked_api_tokens(500).await.unwrap(), 1);
-    let remaining_tokens = repo.list_api_tokens(&user.id).await.unwrap();
+    assert_eq!(repo.purge_ended_api_tokens(500).await.unwrap(), 1);
+    let remaining_tokens = repo.list_api_tokens(Some(&user.id)).await.unwrap();
     let token_ids: Vec<&str> = remaining_tokens.iter().map(|t| t.id.as_str()).collect();
     assert!(token_ids.contains(&"tok-active"));
     assert!(token_ids.contains(&"tok-revoked-new"));

@@ -1,10 +1,10 @@
 //! `IdentityRepository` implementation for `PostgresRepository`.
 
 use super::{
-    require_assignable_role, user_from_pg_row, ApiToken, AuthError, IsolationLevel, PasswordReset,
-    PostgresRepository, Role, Session, TotpRecord, User,
+    api_token_from_pg_row, require_assignable_role, user_from_pg_row, ApiToken, AuthError,
+    IsolationLevel, PasswordReset, PostgresRepository, Role, Session, TotpRecord, User,
 };
-use crate::{StorageError, StorageResult};
+use crate::{auth::LIMITED_TOKEN_PREFIX, StorageError, StorageResult};
 use async_trait::async_trait;
 
 #[async_trait]
@@ -728,57 +728,63 @@ impl crate::IdentityRepository for PostgresRepository {
     }
 
     async fn create_api_token(&self, token: &ApiToken) -> StorageResult<()> {
-        let client = self.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-                &[
-                    &token.id,
-                    &token.user_id,
-                    &token.name,
-                    &token.token_hash,
-                    &token.created_at,
-                    &token.revoked_at,
-                ],
-            )
-            .await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        if let Some(role) = &token.role {
+            require_assignable_role(&tx, role.as_str()).await?;
+        }
+        tx.execute(
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at, role, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[
+                &token.id,
+                &token.user_id,
+                &token.name,
+                &token.stored_digest(),
+                &token.created_at,
+                &token.revoked_at,
+                &token.role.as_ref().map(Role::as_str),
+                &token.expires_at,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn list_api_tokens(&self, user_id: &str) -> StorageResult<Vec<ApiToken>> {
+    async fn list_api_tokens(&self, user_id: Option<&str>) -> StorageResult<Vec<ApiToken>> {
         let client = self.pool.get().await?;
         let rows = client
             .query(
-                "SELECT id, user_id, name, token_hash, created_at, revoked_at
-                 FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+                "SELECT id, user_id, name, token_hash, created_at, revoked_at, role, expires_at
+                 FROM api_tokens WHERE $1::TEXT IS NULL OR user_id = $1 ORDER BY created_at DESC",
                 &[&user_id],
             )
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ApiToken {
-                id: row.get(0),
-                user_id: row.get(1),
-                name: row.get(2),
-                token_hash: row.get(3),
-                created_at: row.get(4),
-                revoked_at: row.get(5),
-            })
-            .collect())
+        rows.iter()
+            .map(|row| api_token_from_pg_row(row, 0))
+            .collect()
     }
 
-    async fn get_user_by_api_token(&self, token_hash: &str) -> StorageResult<Option<User>> {
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> StorageResult<Option<(User, ApiToken)>> {
         let client = self.pool.get().await?;
         let row = client
             .query_opt(
-                "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
+                "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email,
+                        t.id, t.user_id, t.name, t.token_hash, t.created_at, t.revoked_at, t.role, t.expires_at
                  FROM api_tokens t JOIN users u ON u.id = t.user_id
-                 WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND u.active = TRUE",
-                &[&token_hash],
+                 WHERE t.token_hash IN ($1, $2) AND t.revoked_at IS NULL AND u.active = TRUE",
+                &[&token_hash, &format!("{LIMITED_TOKEN_PREFIX}{token_hash}")],
             )
             .await?;
-        row.map(user_from_pg_row).transpose()
+        row.map(|row| {
+            let token = api_token_from_pg_row(&row, 8)?;
+            Ok((user_from_pg_row(row)?, token))
+        })
+        .transpose()
     }
 
     async fn revoke_api_token(&self, id: &str, revoked_at: &str) -> StorageResult<bool> {
@@ -803,15 +809,14 @@ impl crate::IdentityRepository for PostgresRepository {
         Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
     }
 
-    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize> {
+    async fn purge_ended_api_tokens(&self, ended_before: i64) -> StorageResult<usize> {
         let client = self.pool.get().await?;
         let deleted = client
             .execute(
                 "DELETE FROM api_tokens
-                 WHERE revoked_at IS NOT NULL
-                   AND revoked_at ~ '^[0-9]+$'
-                   AND revoked_at::BIGINT < $1",
-                &[&revoked_before],
+                 WHERE CASE WHEN revoked_at ~ '^[0-9]+$' THEN revoked_at::BIGINT < $1 ELSE FALSE END
+                    OR expires_at < $1",
+                &[&ended_before],
             )
             .await?;
         Ok(usize::try_from(deleted).unwrap_or(usize::MAX))

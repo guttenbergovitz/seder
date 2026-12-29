@@ -70,10 +70,15 @@ It is used only when the user table is empty. Once an account exists, change the
 The request has no token, an invalid token, or a revoked one. Check the `Authorization: Bearer`
 header and that the token is still listed under **My account**.
 
+### HTTP 401 with `The supplied bearer token has expired.`
+
+Create a new token under **My account** and give it to the program. An expiry cannot be extended.
+
 ### HTTP 403
 
-The token is valid, but its role does not allow the action on this type or record. Check the
-role's permissions for the type. See [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
+The token is valid, but a role does not allow the action on this type or record. If the message
+says `Token role`, the token is limited to that role: create one with wider rights. Otherwise check
+the permissions of the owner's role for the type. See [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 
 ### HTTP 404 for a record you can see in the admin
 
@@ -95,7 +100,7 @@ A filter, sort or predicate is malformed, or names a field that the type does no
 
 ### GraphQL returns `Bearer token with content write access required`
 
-A mutation was sent without a token, or with a token whose role does not allow the write.
+A mutation was sent without a token, or with one that is invalid, revoked or expired.
 
 ### Results come back cached and stale
 

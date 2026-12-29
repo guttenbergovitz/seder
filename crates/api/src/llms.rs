@@ -537,7 +537,7 @@ collections:
         })
         .await
         .unwrap();
-        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-admin", "agent")
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-admin", "agent", None, None)
             .await
             .unwrap();
 

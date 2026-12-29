@@ -1,6 +1,6 @@
 use application::{
     query::{Comparison, Direction, Operator, Predicate, PublishedQuery, Sort},
-    Action, ContentService, ResolvedRecord, Role,
+    Action, ApiActor, ContentService, ResolvedRecord,
 };
 use async_graphql::{
     ComplexObject, Context, Enum, ErrorExtensions, InputObject, Object, Result, SimpleObject,
@@ -472,8 +472,8 @@ impl QueryRoot {
         ctx: &Context<'_>,
         id: String,
     ) -> Result<Option<PublicationSchedule>> {
-        require_action(ctx, Action::Publish)?;
         let service = ctx.data::<Arc<ContentService>>()?;
+        require_action(ctx, service, Action::Publish).await?;
         record_policy(ctx, service, &id, Action::Publish).await?;
         Ok(publication(ctx, &id)
             .await?
@@ -667,55 +667,28 @@ pub enum ReviewDecisionInput {
 #[derive(Clone, Copy)]
 pub struct MutationAccess(pub bool);
 
-#[derive(Clone)]
-pub struct AuthenticatedRole {
-    pub user_id: Option<String>,
-    pub username: Option<String>,
-    pub role: Role,
-}
-
-impl AuthenticatedRole {
-    pub fn for_user(user_id: String, role: Role) -> Self {
-        Self {
-            user_id: Some(user_id),
-            username: None,
-            role,
-        }
-    }
-
-    pub fn with_username(mut self, username: String) -> Self {
-        self.username = Some(username);
-        self
+fn resolve_audit_actor(ctx: &Context<'_>) -> (Option<String>, String) {
+    match ctx.data_opt::<ApiActor>() {
+        Some(actor) => (Some(actor.id.clone()), actor.username.clone()),
+        None => (None, "graphql-token".to_owned()),
     }
 }
 
-async fn resolve_audit_actor(
-    ctx: &Context<'_>,
-    service: &ContentService,
-) -> (Option<String>, String) {
-    if let Some(actor) = ctx.data_opt::<AuthenticatedRole>() {
-        if let Some(username) = actor.username.clone() {
-            return (actor.user_id.clone(), username);
-        }
-        if let Some(user_id) = actor.user_id.as_deref() {
-            if let Ok(Some(user)) = service.identity().get_user_by_id(user_id).await {
-                return (Some(user.id), user.username);
-            }
-            return (Some(user_id.to_owned()), user_id.to_owned());
-        }
-        return (None, actor.role.as_str().to_owned());
-    }
-    (None, "graphql-token".to_owned())
+/// Names the role that refuses, for error messages.
+fn your_role(ctx: &Context<'_>) -> String {
+    ctx.data_opt::<ApiActor>()
+        .map_or_else(|| "Your role".to_owned(), ApiActor::your_role)
 }
 
-fn require_action(ctx: &Context<'_>, action: Action) -> Result<()> {
-    if let Some(actor) = ctx.data_opt::<AuthenticatedRole>() {
-        return if actor.role.can(action) {
+/// Refuses a caller who may not perform `action` on any content type.
+async fn require_action(ctx: &Context<'_>, service: &ContentService, action: Action) -> Result<()> {
+    if let Some(actor) = ctx.data_opt::<ApiActor>() {
+        return if actor.can_anywhere(service, action).await {
             Ok(())
         } else {
             Err(gql_error(
                 "FORBIDDEN",
-                format!("Role '{}' does not permit this action", actor.role.as_str()),
+                format!("{} does not permit this action", actor.role_label()),
             ))
         };
     }
@@ -738,19 +711,18 @@ async fn resolve_graphql_policy(
     record_type: &str,
     action: Action,
 ) -> Result<(Option<String>, Option<application::TypePolicy>)> {
-    if let Some(actor) = ctx.data_opt::<AuthenticatedRole>() {
-        let policy = service.resolve_policy(record_type, &actor.role).await;
+    if let Some(actor) = ctx.data_opt::<ApiActor>() {
+        let policy = actor.policy(service, record_type).await;
         if !policy.scope_for(action).allows_any() {
             return Err(gql_error(
                 "FORBIDDEN",
                 format!(
-                    "Role '{}' does not permit this action on '{}'",
-                    actor.role.as_str(),
-                    record_type
+                    "{} does not permit this action on '{record_type}'",
+                    actor.role_label()
                 ),
             ));
         }
-        return Ok((actor.user_id.clone(), Some(policy)));
+        return Ok((Some(actor.id.clone()), Some(policy)));
     }
     if ctx
         .data_opt::<MutationAccess>()
@@ -785,7 +757,7 @@ async fn record_policy(
         if !policy.allows_record(action, actor_id.as_deref(), existing.created_by.as_deref()) {
             return Err(gql_error(
                 "FORBIDDEN",
-                format!("Your role may only {action:?} its own records"),
+                format!("{} may only {action:?} its own records", your_role(ctx)),
             ));
         }
     }
@@ -811,7 +783,10 @@ impl MutationRoot {
                 if !policy.scope_for(Action::Publish).allows_any() {
                     return Err(gql_error(
                         "FORBIDDEN",
-                        "Your role does not permit publishing this content type",
+                        format!(
+                            "{} does not permit publishing this content type",
+                            your_role(ctx)
+                        ),
                     ));
                 }
             }
@@ -821,13 +796,14 @@ impl MutationRoot {
                 return Err(gql_error(
                     "FORBIDDEN",
                     format!(
-                        "Your role cannot modify restricted field(s): {}",
+                        "{} cannot modify restricted field(s): {}",
+                        your_role(ctx),
                         fields.join(", ")
                     ),
                 ));
             }
         }
-        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx);
         let create_audit = service
             .build_audit_event(
                 audit_actor_id.as_deref(),
@@ -887,7 +863,7 @@ impl MutationRoot {
             ) {
                 return Err(gql_error(
                     "FORBIDDEN",
-                    "Your role may only update its own records",
+                    format!("{} may only update its own records", your_role(ctx)),
                 ));
             }
             if publish.unwrap_or(false)
@@ -899,14 +875,15 @@ impl MutationRoot {
             {
                 return Err(gql_error(
                     "FORBIDDEN",
-                    "Your role does not permit publishing this record",
+                    format!("{} does not permit publishing this record", your_role(ctx)),
                 ));
             }
             if let Err(fields) = policy.check_write_data(&data, Some(&existing.data)) {
                 return Err(gql_error(
                     "FORBIDDEN",
                     format!(
-                        "Your role cannot modify restricted field(s): {}",
+                        "{} cannot modify restricted field(s): {}",
+                        your_role(ctx),
                         fields.join(", ")
                     ),
                 ));
@@ -917,7 +894,7 @@ impl MutationRoot {
             Some(policy) => policy.preserve_unwritable_fields(&incoming, Some(&existing.data)),
             None => incoming,
         };
-        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx);
         let update_audit = service
             .build_audit_event(
                 audit_actor_id.as_deref(),
@@ -971,7 +948,10 @@ impl MutationRoot {
             ) {
                 return Err(gql_error(
                     "FORBIDDEN",
-                    "Your role may only request review for its own records",
+                    format!(
+                        "{} may only request review for its own records",
+                        your_role(ctx)
+                    ),
                 ));
             }
         }
@@ -1010,7 +990,10 @@ impl MutationRoot {
             if !policy.allows_record(Action::Approve, actor_id.as_deref(), author) {
                 return Err(gql_error(
                     "FORBIDDEN",
-                    "Your role may only decide reviews on its own records",
+                    format!(
+                        "{} may only decide reviews on its own records",
+                        your_role(ctx)
+                    ),
                 ));
             }
             if decision == ReviewDecisionInput::Approve
@@ -1019,7 +1002,7 @@ impl MutationRoot {
             {
                 return Err(gql_error(
                     "FORBIDDEN",
-                    "Your role does not permit publishing on approval",
+                    format!("{} does not permit publishing on approval", your_role(ctx)),
                 ));
             }
         }
@@ -1059,11 +1042,11 @@ impl MutationRoot {
             ) {
                 return Err(gql_error(
                     "FORBIDDEN",
-                    "Your role may only unpublish its own records",
+                    format!("{} may only unpublish its own records", your_role(ctx)),
                 ));
             }
         }
-        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx);
         let audit = service
             .build_audit_event(
                 audit_actor_id.as_deref(),
@@ -1095,19 +1078,19 @@ impl MutationRoot {
                 ) {
                     return Err(gql_error(
                         "FORBIDDEN",
-                        "Your role may only delete its own records",
+                        format!("{} may only delete its own records", your_role(ctx)),
                     ));
                 }
             }
             Some(existing.record_type)
         } else {
-            require_action(ctx, Action::Delete)?;
+            require_action(ctx, service, Action::Delete).await?;
             None
         };
         let Some(record_type) = existing_type else {
             return service.delete_draft(&id).await.map_err(map_app_error);
         };
-        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx);
         let audit = service
             .build_audit_event(
                 audit_actor_id.as_deref(),
@@ -1146,19 +1129,19 @@ impl MutationRoot {
                     ) {
                         return Err(gql_error(
                             "FORBIDDEN",
-                            "Your role may only publish its own records",
+                            format!("{} may only publish its own records", your_role(ctx)),
                         ));
                     }
                 }
                 Some(existing.record_type)
             } else {
-                require_action(ctx, Action::Publish)?;
+                require_action(ctx, service, Action::Publish).await?;
                 None
             };
         let Some(record_type) = existing_type else {
             return Ok(false);
         };
-        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx);
         let audit = service
             .build_audit_event(
                 audit_actor_id.as_deref(),
@@ -1230,7 +1213,8 @@ impl MutationRoot {
                 return Err(gql_error(
                     "FORBIDDEN",
                     format!(
-                        "Your role cannot modify restricted field(s): {}",
+                        "{} cannot modify restricted field(s): {}",
+                        your_role(ctx),
                         fields.join(", ")
                     ),
                 ));

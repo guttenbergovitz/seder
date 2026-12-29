@@ -11,7 +11,32 @@ Seder separates personal account settings from administrator user and role gover
 Available to every signed-in user regardless of role:
 
 - **Change password:** rotate your own password; all other active sessions are signed out automatically while keeping your current session active.
-- **Personal API tokens:** mint and revoke `Bearer` tokens for REST, GraphQL, and MCP integrations. Tokens inherit your exact role permissions and are shown once upon creation.
+- **Personal API tokens:** create and revoke tokens for programs that use REST, GraphQL or MCP. See [below](#personal-api-tokens).
+
+## Personal API tokens
+
+A token lets a program use the API in your name. Create one per program under **My account**, so that
+you can revoke it without stopping the others. Seder shows the token once.
+
+**Rights.** Choose the role whose rights the token gets, or *Everything I may do*. The form suggests
+*Viewer*, which reads drafts and changes nothing. A token can never do more than you: it may do only what
+both your own role and the chosen role allow. If your rights shrink, so do those of your tokens. For
+an unusual set of rights, ask an administrator for a [custom role](#roles-permissions-admin-settings-roles).
+
+| The program | Suggested rights |
+| --- | --- |
+| Builds the site with drafts, or fills a search index | *Viewer* |
+| Imports or edits content | *Editor*, or a custom role for the types it writes |
+| Reads the audit log | *Everything I may do*, created by an administrator |
+
+**Expiry.** Choose 30 or 90 days, one year, a date, or *Never*. A token with a date works until the end of
+that day (UTC). Two weeks before a token expires, the start page shows its owner a notice. Seder sends no
+e-mail, so note the date for a program that nobody watches.
+
+**Replacing a token.** Rights and expiry cannot be changed. Create a new token, switch the program
+over, then revoke the old one.
+
+Creating and revoking a token appears in the audit log, without the token itself.
 
 ## Users & access (`/admin/settings/users`)
 
@@ -20,6 +45,7 @@ Available to administrators:
 - Create accounts via the **Add user** drawer and assign any built-in (`Administrator`, `Editor`, `Viewer`) or custom role.
 - Give each account an **Email** address. It is optional, but single sign-on needs it to match a person to an account. See [Sign-in with SSO](#sign-in-with-sso).
 - Open **Manage** on any user to change their role, deactivate their account (revoking sessions immediately), or reset their password.
+- Under **Manage**, see the active API tokens of an account with their rights and expiry, and revoke them. The token itself is never shown.
 - Seder prevents disabling or demoting the last active administrator.
 - If an operator loses administrator access, reset the password from the CLI with `RECOVERY_PASSWORD=... seder reset-admin <username>`.
 

@@ -2150,9 +2150,10 @@ collections:
 
     // 8. GraphQL user API tokens enforce ADR 0017 roles.
     let ed_user = reopened.get_user_by_username("ed").await.unwrap().unwrap();
-    let (_, ed_token) = auth::create_user_api_token(reopened.as_ref(), &ed_user.id, "ed-cli")
-        .await
-        .unwrap();
+    let (_, ed_token) =
+        auth::create_user_api_token(reopened.as_ref(), &ed_user.id, "ed-cli", None, None)
+            .await
+            .unwrap();
     let gql_create = router
             .clone()
             .oneshot(

@@ -136,17 +136,18 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
-    /// Purges revoked API tokens older than `revoked_before` (active tokens are untouched).
+    /// Purges API tokens that were revoked or expired before `ended_before` (active tokens are
+    /// untouched).
     ///
     /// # Errors
     ///
     /// Returns an error if the repository fails.
-    pub async fn purge_revoked_api_tokens(
+    pub async fn purge_ended_api_tokens(
         &self,
-        revoked_before: i64,
+        ended_before: i64,
     ) -> Result<usize, ApplicationError> {
         self.repository
-            .purge_revoked_api_tokens(revoked_before)
+            .purge_ended_api_tokens(ended_before)
             .await
             .map_err(ApplicationError::Storage)
     }

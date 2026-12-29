@@ -22,8 +22,8 @@ pub mod webhooks;
 pub use localisation::{LocaleAlternate, LocaleCompleteness};
 pub use policy::TypePolicy;
 pub use service::{
-    expected_search_entries_for_record, extract_slug_claims, reindex_migrated_record, SourceReport,
-    VerificationCategory, VerificationIssue, VerificationReport, VerificationSummary,
+    expected_search_entries_for_record, extract_slug_claims, reindex_migrated_record, ApiActor,
+    SourceReport, VerificationCategory, VerificationIssue, VerificationReport, VerificationSummary,
     WithdrawnItem,
 };
 

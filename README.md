@@ -124,7 +124,8 @@ curl "http://127.0.0.1:3000/api/v1/content/articles?limit=10&locale=en"
 # Full-text search
 curl "http://127.0.0.1:3000/api/v1/search?q=harbour"
 
-# Authenticated write, with a personal API token from My account
+# Authenticated write, with a personal API token from My account.
+# Give each token only the rights it needs, and an expiry date.
 curl -X POST http://127.0.0.1:3000/api/v1/content/articles \
   -H "Authorization: Bearer $SEDER_TOKEN" \
   -H "Content-Type: application/json" \

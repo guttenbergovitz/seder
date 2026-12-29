@@ -82,7 +82,7 @@ singletons:
         })
         .await
         .unwrap();
-        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, name)
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, name, None, None)
             .await
             .unwrap();
         tokens.push(raw);
@@ -634,6 +634,8 @@ singletons:
         token_hash: auth::hash_token(&token),
         created_at: now.to_string(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -882,6 +884,8 @@ collections:
             token_hash: auth::hash_token(raw_token),
             created_at: now.to_string(),
             revoked_at: None,
+            role: None,
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -1140,6 +1144,8 @@ collections:
         token_hash: auth::hash_token("seder_json_ed"),
         created_at: now.to_string(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -1304,6 +1310,8 @@ collections:
         token_hash: auth::hash_token("seder_loc_1"),
         created_at: now.to_string(),
         revoked_at: None,
+        role: None,
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -1674,7 +1682,7 @@ async fn custom_roles_ownership_and_field_permissions_contract() {
         })
         .await
         .unwrap();
-        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest")
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest", None, None)
             .await
             .unwrap();
         tokens.push(raw);
@@ -1953,9 +1961,10 @@ collections:
     })
     .await
     .unwrap();
-    let (_, editor_tok) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
-        .await
-        .unwrap();
+    let (_, editor_tok) =
+        auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
+            .await
+            .unwrap();
 
     // Create an unpublished draft article.
     let (status, _, created) = send_json(
@@ -2139,7 +2148,7 @@ collections:
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
 
@@ -2307,7 +2316,7 @@ collections:
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
 
@@ -2452,7 +2461,7 @@ collections:
         })
         .await
         .unwrap();
-        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, name)
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, name, None, None)
             .await
             .unwrap();
         tokens.push(raw);
@@ -2800,12 +2809,14 @@ collections:
         .await
         .unwrap();
     }
-    let (_, editor_tok) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
-        .await
-        .unwrap();
-    let (_, limited_tok) = auth::create_user_api_token(repo.as_ref(), "u-limited", "limited")
-        .await
-        .unwrap();
+    let (_, editor_tok) =
+        auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
+            .await
+            .unwrap();
+    let (_, limited_tok) =
+        auth::create_user_api_token(repo.as_ref(), "u-limited", "limited", None, None)
+            .await
+            .unwrap();
 
     let (status, _, created) = send_json(
         &app,
@@ -2904,7 +2915,7 @@ collections:
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
 
@@ -3004,7 +3015,7 @@ async fn responses_carry_revision_and_status_and_the_revision_chains_writes() {
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
 
@@ -3139,7 +3150,7 @@ async fn if_match_is_exact_and_must_agree_with_the_body() {
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
     let (_, _, created) = send_json(
@@ -3249,9 +3260,10 @@ async fn graphql_translation_mutations_apply_the_record_policy() {
     })
     .await
     .unwrap();
-    let (_, copy_token) = auth::create_user_api_token(repo.as_ref(), "u-gql-copy", "gql")
-        .await
-        .unwrap();
+    let (_, copy_token) =
+        auth::create_user_api_token(repo.as_ref(), "u-gql-copy", "gql", None, None)
+            .await
+            .unwrap();
 
     // The article belongs to the admin, so a copywriter with own-only delete is refused.
     let query =
@@ -3840,7 +3852,7 @@ async fn deny_all_role_is_refused_on_every_rest_content_route() {
     })
     .await
     .unwrap();
-    let (_, raw) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "rest")
+    let (_, raw) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "rest", None, None)
         .await
         .unwrap();
 
@@ -4004,7 +4016,7 @@ async fn own_only_role_is_refused_on_other_users_records_on_every_rest_route() {
         })
         .await
         .unwrap();
-        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest")
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest", None, None)
             .await
             .unwrap();
         tokens.push(raw);
@@ -4396,9 +4408,10 @@ async fn hidden_field_value_stays_out_of_rest_drafts_for_a_role_without_the_fiel
     })
     .await
     .unwrap();
-    let (_, reader_token) = auth::create_user_api_token(repo.as_ref(), "u-reader", "rest")
-        .await
-        .unwrap();
+    let (_, reader_token) =
+        auth::create_user_api_token(repo.as_ref(), "u-reader", "rest", None, None)
+            .await
+            .unwrap();
 
     const SECRET: i64 = 7731;
     let (status, _, created) = send_json(
@@ -4532,7 +4545,7 @@ async fn expand_refuses_unknown_non_relation_and_too_deep_specs() {
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
     let (status, _, created) = send_json(
@@ -4856,7 +4869,7 @@ async fn list_bounds_are_identical_over_rest_and_graphql() {
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
     let (status, _, created) = send_json(
@@ -4945,7 +4958,7 @@ async fn search_pages_with_has_next_and_refuses_long_queries_and_bad_bounds() {
     })
     .await
     .unwrap();
-    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor", None, None)
         .await
         .unwrap();
     for name in ["alpha", "bravo", "charlie", "delta", "echo"] {
@@ -5231,7 +5244,7 @@ async fn app_with_editor(
         updated_at: "1".into(),
     };
     repo.create_user(&editor).await.unwrap();
-    let (_, raw) = auth::create_user_api_token(repo.as_ref(), &editor.id, "rest")
+    let (_, raw) = auth::create_user_api_token(repo.as_ref(), &editor.id, "rest", None, None)
         .await
         .unwrap();
     let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
@@ -5339,9 +5352,10 @@ webhooks:
     })
     .await
     .unwrap();
-    let (_, limited_tok) = auth::create_user_api_token(repo.as_ref(), "u-limited", "rest")
-        .await
-        .unwrap();
+    let (_, limited_tok) =
+        auth::create_user_api_token(repo.as_ref(), "u-limited", "rest", None, None)
+            .await
+            .unwrap();
 
     // Create an author (shared mode) + publish.
     let (status, _, author) = send_json(
@@ -6410,9 +6424,10 @@ collections:
         updated_at: "1".into(),
     };
     repo.create_user(&editor).await.unwrap();
-    let (_, token) = crate::auth::create_user_api_token(repo.as_ref(), &editor.id, "parity")
-        .await
-        .unwrap();
+    let (_, token) =
+        crate::auth::create_user_api_token(repo.as_ref(), &editor.id, "parity", None, None)
+            .await
+            .unwrap();
     crate::mcp::save_mode(repo.as_ref(), crate::mcp::McpMode::DraftWrite)
         .await
         .unwrap();
@@ -6541,7 +6556,7 @@ forms:
         updated_at: "1".into(),
     };
     repo.create_user(&admin).await.unwrap();
-    let (_, admin_tok) = auth::create_user_api_token(repo.as_ref(), &admin.id, "rest")
+    let (_, admin_tok) = auth::create_user_api_token(repo.as_ref(), &admin.id, "rest", None, None)
         .await
         .unwrap();
     let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
@@ -7050,4 +7065,236 @@ collections:
     service.publish_translation(&other, "de").await.unwrap();
     let (status, _, body) = get(&app, old).await;
     assert_eq!((status, &body["id"]), (StatusCode::OK, &json!(other)));
+}
+
+/// ADR 0106: a limited token never does more than its role, on any interface, and cannot get
+/// around the limit with a preview link or a replayed response.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one token story across interfaces")]
+async fn a_limited_token_stays_within_its_role_on_every_interface() {
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        key: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        let (status, _, body) = send_json(app, request.body(body).unwrap()).await;
+        (status, body)
+    }
+
+    let yaml = r"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      secret_note: { type: text }
+";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = Router::new()
+        .nest("/api/v1", super::router())
+        .route("/graphql", axum::routing::post(crate::graphql_handler))
+        .merge(crate::mcp::router())
+        .layer(Extension(state));
+    crate::mcp::save_mode(repo.as_ref(), crate::mcp::McpMode::DraftWrite)
+        .await
+        .unwrap();
+    repo.create_user(&User {
+        id: "u-root".into(),
+        username: "root".into(),
+        email: None,
+        password_hash: "unused".into(),
+        role: Role::Admin,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "drafter".into(),
+        name: "Drafter".into(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "drafter".into(),
+        record_type: "articles".into(),
+        read_scope: storage::AccessScope::All,
+        create_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::from([(
+            "secret_note".into(),
+            storage::FieldAccess::Hidden,
+        )]),
+    })
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for (role, expires_at) in [
+        (None, None),
+        (Some(Role::Viewer), None),
+        (Some(Role::Custom("drafter".into())), None),
+        (None, Some(1)),
+    ] {
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), "u-root", "t", role, expires_at)
+            .await
+            .unwrap();
+        tokens.push(raw);
+    }
+    let [full, viewer, drafter, expired] = tokens.as_slice() else {
+        panic!("four tokens");
+    };
+
+    let articles = "/api/v1/content/articles";
+    let data = json!({ "data": { "title": "Plan", "secret_note": "eyes only" } });
+    let (status, created) = call(&app, "POST", articles, full, Some("k1"), data.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let one = format!("{articles}/{}", created["id"].as_str().unwrap());
+
+    // REST: reading is allowed, everything else names the token's role.
+    let draft = format!("{one}?draft=true");
+    let (status, read) = call(&app, "GET", &draft, viewer, None, Value::Null).await;
+    assert_eq!(
+        (status, &read["data"]["title"]),
+        (StatusCode::OK, &json!("Plan"))
+    );
+    let (_, read) = call(&app, "GET", &draft, drafter, None, Value::Null).await;
+    assert_eq!(read["data"].get("secret_note"), None, "{read}");
+    for (method, uri) in [
+        ("POST", articles.to_string()),
+        ("PUT", one.clone()),
+        ("DELETE", one.clone()),
+        ("POST", format!("{one}/publish")),
+    ] {
+        let (status, body) = call(&app, method, &uri, viewer, None, data.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Token role 'viewer'"),
+            "{body}"
+        );
+    }
+    let (status, _) = call(&app, "GET", "/api/v1/audit", full, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, "GET", "/api/v1/audit", viewer, None, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A stored response of the full token holds the hidden field. The limited one must not get it.
+    let (status, replay) = call(&app, "POST", articles, drafter, Some("k1"), data.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{replay}");
+    let plain = json!({ "data": { "title": "Other" } });
+    let (_, first) = call(&app, "POST", articles, full, Some("k2"), plain.clone()).await;
+    let (status, second) = call(&app, "POST", articles, drafter, Some("k2"), plain).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(first["id"], second["id"], "responses are kept per limit");
+
+    // A preview link shows what the token may read, not what its owner may.
+    let link = format!("{one}/preview-token");
+    for (token, sees_note) in [(full, true), (drafter, false)] {
+        let (status, minted) = call(&app, "POST", &link, token, None, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{minted}");
+        let (status, shown) = call(
+            &app,
+            "GET",
+            minted["preview_api_url"].as_str().unwrap(),
+            "",
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown["data"].get("secret_note").is_some(),
+            sees_note,
+            "{shown}"
+        );
+    }
+
+    // GraphQL: a custom role may do what its rules allow, and no more.
+    let create = json!({
+        "query": "mutation { createDocument(type: \"articles\", data: { title: \"G\" }, publish: false) { id } }"
+    });
+    let (_, refused) = call(&app, "POST", "/graphql", viewer, None, create.clone()).await;
+    assert_eq!(
+        refused["errors"][0]["extensions"]["code"], "FORBIDDEN",
+        "{refused}"
+    );
+    let (_, allowed) = call(&app, "POST", "/graphql", drafter, None, create.clone()).await;
+    assert!(allowed["errors"].is_null(), "{allowed}");
+    let (_, refused) = call(&app, "POST", "/graphql", expired, None, create).await;
+    assert_eq!(
+        refused["errors"][0]["extensions"]["code"], "UNAUTHENTICATED",
+        "{refused}"
+    );
+
+    // MCP: the tool list follows the rights, including those of a custom role.
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    for (token, writes) in [(full, true), (viewer, false), (drafter, true)] {
+        let (_, listed) = call(&app, "POST", "/mcp", token, None, list.clone()).await;
+        assert_eq!(
+            listed.to_string().contains("create_draft"),
+            writes,
+            "{listed}"
+        );
+    }
+    let write = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "create_draft", "arguments": { "type": "articles", "data": { "title": "M" } } }
+    });
+    let (_, refused) = call(&app, "POST", "/mcp", viewer, None, write).await;
+    assert!(
+        refused.to_string().contains("Token role 'viewer'"),
+        "{refused}"
+    );
+
+    // An expired token says so.
+    let (status, body) = call(&app, "GET", &draft, expired, None, Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["detail"], "The supplied bearer token has expired.");
+    let (status, body) = call(&app, "POST", "/mcp", expired, None, list).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.to_string().contains("has expired"), "{body}");
 }

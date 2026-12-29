@@ -21,11 +21,11 @@ pub(super) async fn list_audit_events(
         Ok(user) => user,
         Err(denied) => return *denied,
     };
-    if !user.role.can_manage_users() {
+    if !user.is_unlimited_admin() {
         return problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
-            "Administrator role is required to view audit events.",
+            "Viewing audit events needs an administrator's token without a role limit.",
             None,
         );
     }

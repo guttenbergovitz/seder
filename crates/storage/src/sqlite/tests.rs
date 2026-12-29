@@ -770,6 +770,12 @@ mod migration_rewrite_tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn limited_api_tokens_keep_their_limit() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::parity_tests::verify_limited_api_tokens(&repo).await;
+    }
+
+    #[tokio::test]
     async fn api_tokens_end_with_reset_and_deactivation() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::parity_tests::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
