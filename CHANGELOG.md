@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-29
+
 ### Added
 - **API tokens with an expiry date and narrower rights (`seder-955`, ADR 0106):** a new personal API
   token can be limited to a role and can expire after 30 or 90 days, after a year, or on a chosen
