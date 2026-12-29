@@ -129,3 +129,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0103 | [Record cards in rich text](0103-record-cards-in-rich-text.md) | Accepted |
 | 0104 | [Navigation menus as one tree](0104-navigation-menus.md) | Accepted | A `menu` field holds the whole tree: links to records, own addresses and headings, with translated labels and exceptions for single languages. |
 | 0105 | [Former slugs keep leading to their record](0105-former-slugs.md) | Accepted | A published slug that is replaced stays with its record: lookup by slug redirects to the current one, and a list serves static sites. |
+| 0106 | [API tokens with an expiry date and narrower rights](0106-limited-api-tokens.md) | Proposed | A token may be limited to a role and get an expiry; it never exceeds its owner, and older releases refuse limited tokens. |
