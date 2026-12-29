@@ -12,7 +12,7 @@ axum = { version = "0.8", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 imagesize = "0.15"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
-minijinja = { version = "2.12", features = ["serde"] }
+minijinja = { version = "3.1", features = ["serde"] }
 murklet = { git = "https://github.com/guttenbergovitz/murklet", tag = "v0.10.0", default-features = false }
 # oEmbed lookups for video fields (ADR 0056); ring avoids aws-lc's C build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
